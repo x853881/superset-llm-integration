@@ -1,0 +1,90 @@
+# Superset with this extension, for the LLM-quality suite (llm-eval-suite/). Start it with
+# dev/eval-up.sh, which also says what to put in llm-eval-suite/.env.eval.
+#
+#   superset    Superset 6.1 on http://localhost:8091 (admin / admin), on gunicorn with several
+#               workers, so the suite can send requests in parallel
+#   bundler     Bundles the plugin from the repo as it was at start-up: a snapshot, so a long run
+#               isn't changed by edits made meanwhile. dev/eval-up.sh runs it again each time.
+#   postgres    Superset's own metadata, and the "Warehouse" database the ACLED test tables go in
+#
+# Its own project, so it runs beside the development Superset (docker-compose.yaml). It reads the
+# same .env, but only the OpenRouter key and the EVAL_ settings. The plugin calls OpenRouter
+# directly, as in production it calls its model service: no stand-in.
+
+name: superset-llm-eval
+
+services:
+  superset:
+    build: ./dev/superset
+    ports:
+      - "127.0.0.1:${EVAL_SUPERSET_PORT:-8091}:8088"
+    # The plugin's settings: what we recommend, then only what the evals need, then a trial's own.
+    env_file:
+      - deploy/recommended.env
+      - dev/settings/eval.env
+      - path: dev/settings/eval.local.env
+        required: false
+    environment:
+      SUPERSET_CONFIG_PATH: /app/dev/superset_config.py
+      ADMIN_USERNAME: ${EVAL_SUPERSET_USERNAME:-admin}
+      ADMIN_PASSWORD: ${EVAL_SUPERSET_PASSWORD:-admin}
+      LOAD_EXAMPLES: "no"
+      SUPERSET_SERVER: gunicorn
+      SERVER_WORKER_AMOUNT: ${EVAL_WORKERS:-4}
+      SERVER_THREADS_AMOUNT: ${EVAL_THREADS:-10}
+      # Above the suite's latency budgets (PLUGIN_LATENCY_BUDGET_S), so a slow answer is timed
+      # rather than cut off by gunicorn.
+      GUNICORN_TIMEOUT: ${EVAL_TIMEOUT:-120}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?Put OPENROUTER_API_KEY in .env (dev/up.sh asks for it)}
+      # The suite runs generated SQL to time it, so the Warehouse must refuse changes.
+      WAREHOUSE_ALLOW_DML: "false"
+    volumes:
+      - ./dev/eval/superset_config.py:/app/dev/superset_config.py:ro
+      - ./deploy/superset_config_docker.py:/app/pythonpath/superset_config_docker.py:ro
+      - ./dev/start.sh:/app/dev/start.sh:ro
+      - ./e2e/harness/superset/register_warehouse.py:/app/dev/register_warehouse.py:ro
+      - ./dev/register_estate.py:/app/dev/register_estate.py:ro
+      # The bundle, where deploy/superset_config_docker.py's EXTENSIONS_PATH looks
+      - bundle:/app/docker/extensions-installed:ro
+      - superset_home:/app/superset_home
+    command: ["bash", "/app/dev/start.sh"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8088/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 600s
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  bundler:
+    build: ./dev/watcher
+    profiles: ["bundle"] # only when dev/eval-up.sh runs it
+    command: ["bash", "/usr/local/bin/bundle.sh"]
+    volumes:
+      - ./:/src:ro
+      - ./dev/eval/bundle.sh:/usr/local/bin/bundle.sh:ro
+      - bundler_node_modules:/work/frontend/node_modules
+      - bundle:/bundle
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: superset
+      POSTGRES_PASSWORD: superset
+      POSTGRES_DB: superset
+    volumes:
+      - ./e2e/harness/postgres:/docker-entrypoint-initdb.d:ro
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U superset -d warehouse"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  superset_home:
+  bundle:
+  bundler_node_modules:
+  postgres_data:

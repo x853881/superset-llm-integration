@@ -1,0 +1,170 @@
+# Superset with this extension, for development and for the acceptance tests (e2e/).
+#
+#   superset    Superset 6.1 on http://localhost:8088 (admin / admin), with this repo loaded from disk
+#   watcher     Builds the plugin into dist/ and rebuilds it on every change (superset-extensions dev)
+#   postgres    The "Warehouse" database analysts query in SQL Lab (the example data stays in SQLite)
+#   stand-in    Stands in for the LLM (OpenRouter). Superset always talks to it, never to OpenRouter.
+#   phoenix     Optional: Arize Phoenix, to see every LLM call as a trace (see below)
+#   estate-oracle, estate-trino
+#               Optional: the test estate, waxwing-sql's test databases (see below)
+#
+# Usage:
+#   dev/up.sh                    # the first time: makes .env and asks for the OpenRouter key, then starts
+#   docker compose up            # after that, the same (needs OPENROUTER_API_KEY in .env)
+#
+# By default the stand-in passes every request through to OpenRouter. The acceptance tests switch it
+# to replaying recordings (cd e2e && npm run harness:up); see e2e/README.md.
+#
+# Compose reads .env from this folder, the same file the Playwright config reads, so the key, the
+# admin's credentials and the ports are set in one place (see .env.example).
+
+services:
+  superset:
+    # apache/superset:6.1.0 with frontend fixes and database drivers: see dev/superset/README.md
+    build: ./dev/superset
+    ports:
+      - "127.0.0.1:${SUPERSET_PORT:-8088}:8088"
+    # The plugin's settings: what we recommend everywhere, then what this environment changes (dev,
+    # or e2e when the tests start it with SETTINGS_ENV=e2e), then anyone's own. Later files win.
+    env_file:
+      - deploy/recommended.env
+      - dev/settings/${SETTINGS_ENV:-dev}.env
+      - path: dev/settings/${SETTINGS_ENV:-dev}.local.env
+        required: false
+    environment:
+      SUPERSET_CONFIG_PATH: /app/dev/superset_config.py
+      FLASK_DEBUG: "1"
+      ADMIN_USERNAME: ${SUPERSET_USERNAME:-admin}
+      ADMIN_PASSWORD: ${SUPERSET_PASSWORD:-admin}
+      LOAD_EXAMPLES: ${LOAD_EXAMPLES:-yes}
+      # dev: Flask's dev server with auto-reload; gunicorn: Superset's production server (the tests)
+      SUPERSET_SERVER: ${SUPERSET_SERVER:-dev}
+      # The plugin's LLM is the stand-in, never OpenRouter directly; these beat the settings files.
+      # The stand-in sets the real key, so Superset only has a dummy: long and unlikely, because the
+      # stand-in refuses to write a recording containing any Authorization value it has seen, and a
+      # short one could turn up in a prompt by chance.
+      NLSQL_LLM_BASE_URL: http://stand-in:8080/api/v1
+      NLSQL_EMBEDDING_BASE_URL: http://stand-in:8080/api/v1
+      NLSQL_LLM_API_KEY: waxwing-ui-testing-dummy-key-7c41e9a0b35f4d62
+    volumes:
+      # Dev config + startup script
+      - ./dev/superset_config.py:/app/dev/superset_config.py:ro
+      # The plugin's settings, on Superset's PYTHONPATH, as in Superset's own docker setup
+      - ./deploy/superset_config_docker.py:/app/pythonpath/superset_config_docker.py:ro
+      - ./dev/start.sh:/app/dev/start.sh:ro
+      - ./e2e/harness/superset/register_warehouse.py:/app/dev/register_warehouse.py:ro
+      - ./dev/register_estate.py:/app/dev/register_estate.py:ro
+      # This repo, loaded from disk via LOCAL_EXTENSIONS
+      - ./:/app/extensions/nltosqlandback
+      # Persist the SQLite metadata DB between restarts
+      - superset_home:/app/superset_home
+    command: ["bash", "/app/dev/start.sh"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8088/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 900s # migrations, `superset init` and the example data on a fresh volume
+    depends_on:
+      watcher:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      stand-in:
+        condition: service_healthy
+      estate-oracle:
+        condition: service_healthy
+        required: false
+      estate-trino:
+        condition: service_started
+        required: false
+
+  # Builds the plugin into dist/, where Superset loads it from, and rebuilds it whenever the code
+  # changes. Don't also run superset-extensions dev on the host: both would write dist/.
+  watcher:
+    build: ./dev/watcher
+    volumes:
+      - ./:/repo
+      # The container's own packages (Linux builds), apart from any node_modules on the host
+      - frontend_node_modules:/repo/frontend/node_modules
+    healthcheck:
+      test: ["CMD", "test", "-f", "/repo/dist/manifest.json"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 600s # npm ci and the first build on a fresh volume
+
+  # The "Warehouse" database analysts query in SQL Lab: empty, so each test creates the tables it
+  # needs. Superset registers it on start-up (e2e/harness/superset/register_warehouse.py).
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: superset
+      POSTGRES_PASSWORD: superset
+      POSTGRES_DB: superset
+    volumes:
+      - ./e2e/harness/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U superset -d warehouse"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Stands in for the LLM: passes everything through to OpenRouter (the default), records what's
+  # missing, or replays the recordings in e2e/tests/recordings. See e2e/stand-in/README.md.
+  stand-in:
+    build: ./e2e/stand-in
+    ports:
+      - "127.0.0.1:${STAND_IN_PORT:-8089}:8080" # the tests reach the control channel here
+    environment:
+      STAND_IN_MODE: ${STAND_IN_MODE:-pass-through}
+      ALLOW_RECORDING: ${ALLOW_RECORDING:-true}
+      UPSTREAM_API_KEY: ${OPENROUTER_API_KEY:-} # only read when passing through or recording
+    volumes:
+      - ./e2e/tests/recordings:/recordings # read-write: recordings land in the working tree
+      - ./e2e/harness/stand-in.yaml:/config/stand-in.yaml:ro
+    # On Linux, if your uid isn't 1000, uncomment to run as yourself (see e2e/stand-in/README.md):
+    # user: "${UID:-1000}:${GID:-1000}"
+
+  # Optional: Arize Phoenix, to see every LLM call as a trace. Start with
+  #   dev/up.sh --profile phoenix
+  # with NLSQL_PHOENIX_ENDPOINT=http://phoenix:6006 in dev/settings/dev.local.env,
+  # and open http://localhost:6006.
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    profiles: ["phoenix"]
+    ports:
+      - "127.0.0.1:6006:6006"
+
+  # Optional: the test estate, Oracle and Trino with waxwing-sql's test data already in them, from
+  # private dated images. Start with COMPOSE_PROFILES=estate in .env (or dev/up.sh --profile estate);
+  # dev/up.sh pulls the images with ESTATE_GHCR_TOKEN. Superset registers them as Estate Oracle and
+  # Estate Trino (dev/register_estate.py). Needs about 10 GB of memory in Docker.
+  estate-oracle:
+    image: ${ESTATE_REGISTRY:-ghcr.io/your-org}/estate-oracle:${ESTATE_TAG:-2026-12-08}
+    profiles: ["estate"]
+    environment:
+      ORACLE_PASSWORD: oracle_system_pw # SYSTEM's; the estate's own logins come with the data
+    ports:
+      - "127.0.0.1:${ESTATE_ORACLE_PORT:-1522}:1521"
+    volumes:
+      - estate_oracle_data:/opt/oracle/oradata
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      start_period: 15m # the first start imports the estate, about 90 seconds
+      retries: 30
+
+  estate-trino:
+    image: ${ESTATE_REGISTRY:-ghcr.io/your-org}/estate-trino:${ESTATE_TAG:-2026-12-08}
+    profiles: ["estate"]
+    mem_limit: ${ESTATE_TRINO_MEMORY:-6g} # the heap is 65% of this
+    ports:
+      - "127.0.0.1:${ESTATE_TRINO_PORT:-8092}:8080"
+
+volumes:
+  superset_home:
+  frontend_node_modules:
+  # Named after the tag, so a newer estate starts on a fresh database rather than the old data.
+  estate_oracle_data:
+    name: ${COMPOSE_PROJECT_NAME}_estate-oracle-${ESTATE_TAG:-2026-12-08}

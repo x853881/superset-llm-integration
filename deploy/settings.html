@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>AI Assistant settings: merge ours with yours</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --ink: #1f2328; --soft: #59636e; --line: #d1d9e0; --back: #f6f8fa; --accent: #0969da; --warn: #9a6700; --bad: #cf222e; }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: var(--ink); margin: 0 auto; max-width: 1100px; padding: 24px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 28px 0 6px; border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+  p { margin: 6px 0; }
+  .soft { color: var(--soft); }
+  code, textarea, .value { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
+  .drop { border: 2px dashed var(--line); border-radius: 8px; padding: 12px; background: var(--back); }
+  .drop.over { border-color: var(--accent); }
+  .drop h3 { margin: 0 0 4px; font-size: 15px; }
+  .drop textarea { width: 100%; height: 120px; margin-top: 8px; }
+  .status { font-size: 13px; margin-top: 4px; }
+  .status.bad { color: var(--bad); }
+  table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+  th, td { text-align: left; vertical-align: top; padding: 6px 8px; border-top: 1px solid var(--line); }
+  th { font-size: 13px; color: var(--soft); font-weight: 600; }
+  td.name { width: 24%; font-weight: 600; word-break: break-all; }
+  td.decide { width: 240px; }
+  .value { white-space: pre-wrap; word-break: break-all; }
+  .reason { font-size: 13px; color: var(--soft); margin-top: 4px; white-space: pre-wrap; }
+  .why { width: 100%; margin-top: 4px; font: inherit; font-size: 13px; padding: 4px 6px; }
+  .warn { color: var(--warn); font-size: 13px; }
+  label { cursor: pointer; }
+  .outputs { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .outputs textarea, #note { width: 100%; height: 260px; }
+  .bar { display: flex; gap: 8px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+  button { font: inherit; font-size: 13px; padding: 3px 10px; border: 1px solid var(--line); border-radius: 6px; background: #fff; cursor: pointer; }
+  .hidden { display: none; }
+  .count { color: var(--soft); font-weight: normal; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>AI Assistant settings: merge ours with yours</h1>
+<p>Drop in the settings we recommend and the ones your Superset runs with now. The page shows where
+they differ, you decide each one, and it gives you the merged settings to deploy and a note for us
+saying what you kept and why.</p>
+<p class="soft">Everything stays in this browser: nothing is fetched or sent. Values of keys, tokens
+and passwords are never shown, only whether they're set.</p>
+
+<div class="inputs">
+  <div class="drop" id="drop-ours">
+    <h3>Ours: <code>deploy/recommended.env</code></h3>
+    <p class="soft">From the same checkout as this page. Drop the file here, choose it, or paste it.</p>
+    <input type="file" id="file-ours">
+    <textarea id="text-ours" spellcheck="false" placeholder="NLSQL_...=..."></textarea>
+    <div class="status" id="status-ours"></div>
+  </div>
+  <div class="drop" id="drop-theirs">
+    <h3>Yours: what the site runs now</h3>
+    <p class="soft">Any of: <code>kubectl exec &lt;pod&gt; -- env | grep ^NLSQL_</code>, an env file,
+      the ConfigMap's YAML, or the deployment's <code>env:</code> block.</p>
+    <input type="file" id="file-theirs">
+    <textarea id="text-theirs" spellcheck="false" placeholder="NLSQL_...=..."></textarea>
+    <div class="status" id="status-theirs"></div>
+  </div>
+</div>
+
+<div id="result" class="hidden">
+  <div id="groups"></div>
+
+  <h2>The merged settings</h2>
+  <p class="soft">Keys and passwords are left out: keep them where they are (a Secret, say). The
+    ones you have are listed as comments.</p>
+  <p class="warn" id="open"></p>
+  <div class="outputs">
+    <div>
+      <div class="bar"><strong>As an env file</strong> (for a ConfigMap or <code>.env</code>)
+        <button data-copy="out-env">Copy</button><button data-save="out-env" data-file="nlsql.env">Save</button></div>
+      <textarea id="out-env" readonly spellcheck="false"></textarea>
+    </div>
+    <div>
+      <div class="bar"><strong>As a Kubernetes <code>env:</code> block</strong>
+        <button data-copy="out-k8s">Copy</button><button data-save="out-k8s" data-file="nlsql-env.yaml">Save</button></div>
+      <textarea id="out-k8s" readonly spellcheck="false"></textarea>
+    </div>
+  </div>
+
+  <h2>The note for us</h2>
+  <div class="bar">
+    <label><input type="checkbox" id="no-values"> Leave values out</label>
+    <button data-copy="note">Copy</button><button data-save="note" data-file="settings-note.txt">Save</button>
+  </div>
+  <textarea id="note" readonly spellcheck="false"></textarea>
+</div>
+
+<script id="merge-logic">
+var Merge = (function () {
+  // Settings the plugin no longer reads, each with the one that replaced it (settings.REPLACED).
+  var REPLACED = {
+    "NLSQL_EMBEDDING_DOCUMENT_PREFIX": "NLSQL_EMBEDDING",
+    "NLSQL_EMBEDDING_MODEL": "NLSQL_EMBEDDING",
+    "NLSQL_EMBEDDING_QUERY_PREFIX": "NLSQL_EMBEDDING"
+  };
+  var SECRET = /KEY|PASSWORD|TOKEN|SECRET/;
+  var TRUE = ["true", "yes", "on", "1"], FALSE = ["false", "no", "off", "0"];
+
+  function isSecret(name) { return SECRET.test(name); }
+
+  function unquoteEnv(raw) {
+    var value = raw.trim();
+    if (value.length > 1 && value[0] === '"' && value[value.length - 1] === '"') {
+      return value.slice(1, -1).replace(/\\n/g, "\n").replace(/\\"/g, '"');
+    }
+    if (value.length > 1 && value[0] === "'" && value[value.length - 1] === "'") return value.slice(1, -1);
+    return value;
+  }
+
+  function unquoteYaml(raw) {
+    var value = raw.trim();
+    if (value.length > 1 && value[0] === '"' && value[value.length - 1] === '"') {
+      try { return JSON.parse(value); } catch (e) { return value.slice(1, -1); }
+    }
+    if (value.length > 1 && value[0] === "'" && value[value.length - 1] === "'") return value.slice(1, -1).replace(/''/g, "'");
+    return value.replace(/\s+#.*$/, "");
+  }
+
+  // Settings from an env file (as Docker Compose reads it), `env` output, a ConfigMap's data or an
+  // `env:` block. Each: {name, value, fromSecret}. The comment block just above a group of settings
+  // is that group's reason. Later lines win, as in Compose.
+  function parse(text) {
+    var lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+    var found = {}, order = [], comment = [], reason = "", inGroup = false, dupes = [];
+    function add(name, value, fromSecret) {
+      if (name in found) dupes.push(name); else order.push(name);
+      found[name] = { name: name, value: value, fromSecret: !!fromSecret, reason: reason };
+    }
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i], m;
+      if (!line.trim()) { comment = []; inGroup = false; reason = ""; continue; }
+      if (/^\s*#/.test(line)) {
+        if (inGroup) { comment = []; inGroup = false; }
+        comment.push(line.replace(/^\s*#\s?/, ""));
+        continue;
+      }
+      if (!inGroup) { reason = comment.join("\n").trim().replace(/([^\n])\n(?!\n)/g, "$1 "); comment = []; inGroup = true; }
+      if ((m = line.match(/^\s*(?:export\s+)?(NLSQL_[A-Z0-9_]+)=(.*)$/))) { add(m[1], unquoteEnv(m[2])); continue; }
+      if ((m = line.match(/^\s*-\s*name:\s*["']?(NLSQL_[A-Z0-9_]+)["']?\s*$/))) {
+        var indent = line.match(/^\s*/)[0].length, value = null, fromSecret = false;
+        for (var j = i + 1; j < lines.length; j++) {
+          var next = lines[j];
+          if (!next.trim()) continue;
+          if (next.match(/^\s*/)[0].length <= indent || /^\s*-\s/.test(next)) break;
+          var v = next.match(/^\s*value:\s*(.*)$/);
+          if (v) { value = blockOr(lines, j, v[1]); }
+          if (/^\s*valueFrom:/.test(next)) fromSecret = true;
+        }
+        add(m[1], value === null ? "" : value, fromSecret);
+        continue;
+      }
+      if ((m = line.match(/^\s*["']?(NLSQL_[A-Z0-9_]+)["']?:\s*(.*)$/))) { add(m[1], blockOr(lines, i, m[2])); continue; }
+    }
+    return { settings: found, order: order, dupes: dupes };
+  }
+
+  // A YAML value, following a `|` or `>` block onto the more indented lines below it.
+  function blockOr(lines, at, rest) {
+    var head = rest.trim();
+    if (!/^[|>][+-]?$/.test(head)) return unquoteYaml(rest);
+    var indent = lines[at].match(/^\s*/)[0].length, out = [], width = null;
+    for (var k = at + 1; k < lines.length; k++) {
+      var line = lines[k], lead = line.match(/^\s*/)[0].length;
+      if (line.trim() && lead <= indent) break;
+      if (width === null && line.trim()) width = lead;
+      out.push(line.slice(width || 0));
+    }
+    while (out.length && !out[out.length - 1].trim()) out.pop();
+    return head[0] === ">" ? out.join(" ") : out.join("\n");
+  }
+
+  // Values the plugin would read the same: true/yes/on/1, JSON with its keys in any order, 120000/120_000.
+  function canonical(value) {
+    var text = String(value).trim(), lower = text.toLowerCase();
+    if (TRUE.indexOf(lower) >= 0) return "true";
+    if (FALSE.indexOf(lower) >= 0) return "false";
+    if (/^-?[0-9][0-9_]*(\.[0-9]+)?$/.test(text)) return String(Number(text.replace(/_/g, "")));
+    if (/^[\[{]/.test(text)) {
+      try { return JSON.stringify(sorted(JSON.parse(text))); } catch (e) { /* not JSON: as text */ }
+    }
+    return text;
+  }
+
+  function sorted(value) {
+    if (Array.isArray(value)) return value.map(sorted);
+    if (value && typeof value === "object") {
+      var out = {};
+      Object.keys(value).sort().forEach(function (key) { out[key] = sorted(value[key]); });
+      return out;
+    }
+    return value;
+  }
+
+  function same(a, b) { return canonical(a) === canonical(b); }
+
+  // Each setting in one of: same, ours (only), theirs (only), different, replaced.
+  function compare(ours, theirs) {
+    var rows = [], names = {};
+    Object.keys(ours.settings).concat(Object.keys(theirs.settings)).forEach(function (n) { names[n] = true; });
+    Object.keys(names).sort().forEach(function (name) {
+      var o = ours.settings[name], t = theirs.settings[name], group;
+      if (t && REPLACED[name]) group = "replaced";
+      else if (o && t) group = (!t.fromSecret && same(o.value, t.value)) ? "same" : "different";
+      else group = o ? "ours" : "theirs";
+      rows.push({ name: name, group: group, ours: o || null, theirs: t || null, secret: isSecret(name), replacedBy: REPLACED[name] || null });
+    });
+    return rows;
+  }
+
+  // What each row starts as: ours added, the site's own kept, replaced ones dropped. Where the two
+  // differ, nothing: the site decides each.
+  function defaults(rows) {
+    var choices = {};
+    rows.forEach(function (row) {
+      choices[row.name] = {
+        same: "ours", ours: "ours", different: null, theirs: "theirs", replaced: "drop"
+      }[row.group];
+    });
+    return choices;
+  }
+
+  // The merged settings: [{name, value}] to deploy, the secret names left as they are, and the
+  // differences not decided yet.
+  function merged(rows, choices) {
+    var out = [], secrets = [], open = [];
+    rows.forEach(function (row) {
+      var choice = choices[row.name];
+      if (row.secret) { if (row.theirs) secrets.push(row.name); return; }
+      if (!choice) { open.push(row.name); return; }
+      if (choice === "ours" && row.ours) out.push({ name: row.name, value: row.ours.value });
+      else if (choice === "theirs" && row.theirs) out.push({ name: row.name, value: row.theirs.value, fromSecret: row.theirs.fromSecret });
+    });
+    return { settings: out, secrets: secrets, open: open };
+  }
+
+  function envLine(name, value) {
+    var text = String(value);
+    if (/^[\[{]/.test(text) && text.indexOf("'") < 0 && text.indexOf("\n") < 0) return name + "='" + text + "'";
+    if (/[\s"'#\\$`]/.test(text) || text === "") return name + '="' + text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n") + '"';
+    return name + "=" + text;
+  }
+
+  function envFile(result, stamp) {
+    var lines = ["# AI Assistant settings, merged with deploy/recommended.env " + stamp + "."];
+    result.settings.forEach(function (s) {
+      if (s.fromSecret) lines.push("# " + s.name + ": from a Secret, as before");
+      else lines.push(envLine(s.name, s.value));
+    });
+    result.secrets.forEach(function (name) { lines.push("# " + name + ": kept where it is now, not shown here"); });
+    result.open.forEach(function (name) { lines.push("# " + name + ": not decided yet - pick ours or yours on the page"); });
+    return lines.join("\n") + "\n";
+  }
+
+  function k8sBlock(result, stamp) {
+    var lines = ["# AI Assistant settings, merged with deploy/recommended.env " + stamp + "."];
+    result.settings.forEach(function (s) {
+      if (s.fromSecret) { lines.push("# " + s.name + ": from a Secret, as before"); return; }
+      lines.push("- name: " + s.name, "  value: " + JSON.stringify(String(s.value)));
+    });
+    result.secrets.forEach(function (name) { lines.push("# " + name + ": kept where it is now, not shown here"); });
+    result.open.forEach(function (name) { lines.push("# " + name + ": not decided yet - pick ours or yours on the page"); });
+    return lines.join("\n") + "\n";
+  }
+
+  function shown(row, side, withValues) {
+    var s = row[side];
+    if (!s) return "";
+    if (row.secret || s.fromSecret || !withValues) return "";
+    return "=" + oneLine(s.value);
+  }
+
+  function oneLine(value) {
+    var text = String(value).replace(/\n/g, "\\n");
+    return text.length > 120 ? text.slice(0, 117) + "..." : text;
+  }
+
+  function because(why, said) {
+    if (why && why.trim()) return ": " + why.trim().replace(/\s+/g, " ").replace(/[.]$/, "") + ".";
+    return /\.\.\.$/.test(said) ? "" : ".";
+  }
+
+  // The note for us: one sentence per decision that isn't simply taking our recommendation.
+  function note(rows, choices, whys, stamp, withValues) {
+    var lines = ["Merged with deploy/recommended.env " + stamp + "."], kept = 0, open = [];
+    rows.forEach(function (row) {
+      var choice = choices[row.name], why = whys[row.name] || "", n = row.name;
+      var ours = shown(row, "ours", withValues), theirs = shown(row, "theirs", withValues);
+      if (row.group === "same") { kept++; return; }
+      if (row.group === "different") {
+        if (!choice) open.push(n);
+        else if (choice === "theirs") lines.push("Kept the site's " + n + theirs + " over the recommended " + (withValues && !row.secret ? oneLine(row.ours.value) : "value") + because(why));
+        else if (why.trim()) lines.push("Took the recommended " + n + ours + " over the site's" + (withValues && theirs ? " " + theirs.slice(1) : " value") + because(why));
+        else kept++;
+      } else if (row.group === "ours") {
+        if (choice === "ours") lines.push("Added the recommended " + n + ours + because(why, ours));
+        else lines.push("Didn't add the recommended " + n + ours + because(why, ours));
+      } else if (row.group === "theirs") {
+        if (row.secret) return;
+        if (choice === "theirs") lines.push("Kept the site's " + n + theirs + ", which we don't recommend" + because(why));
+        else lines.push("Dropped the site's " + n + theirs + because(why));
+      } else if (row.group === "replaced") {
+        if (choice === "theirs") lines.push("Kept " + n + theirs + ", though " + row.replacedBy + " replaced it" + because(why));
+        else lines.push("Dropped " + n + ", replaced by " + row.replacedBy + because(why));
+      }
+    });
+    if (kept) lines.push(kept + " setting" + (kept === 1 ? "" : "s") + " as recommended.");
+    if (open.length) lines.push("Not decided yet: " + open.join(", ") + ".");
+    return lines.join("\n") + "\n";
+  }
+
+  // `git hash-object` of the file, so the note says which recommended.env it was merged with.
+  function blobHash(text, digest) {
+    var bytes = new TextEncoder().encode(text);
+    var head = new TextEncoder().encode("blob " + bytes.length + "\0");
+    var all = new Uint8Array(head.length + bytes.length);
+    all.set(head); all.set(bytes, head.length);
+    return digest("SHA-1", all).then(function (buffer) {
+      return Array.prototype.map.call(new Uint8Array(buffer), function (b) { return ("0" + b.toString(16)).slice(-2); }).join("");
+    });
+  }
+
+  return {
+    REPLACED: REPLACED, parse: parse, compare: compare, defaults: defaults, merged: merged,
+    envFile: envFile, k8sBlock: k8sBlock, note: note, canonical: canonical, blobHash: blobHash, isSecret: isSecret
+  };
+})();
+</script>
+
+<script>
+(function () {
+  var texts = { ours: "", theirs: "" }, rows = [], choices = {}, whys = {}, stamp = "(not hashed)";
+  var GROUPS = [
+    ["different", "Different", "We recommend one value and the site has another. Pick one, and say why if you keep the site's."],
+    ["ours", "Ours only", "We recommend these and the site doesn't set them. Add them?"],
+    ["theirs", "Yours only", "The site sets these and we don't recommend a value. Kept unless you drop them: say why you keep them."],
+    ["replaced", "Replaced, still set", "The plugin no longer reads these. While any is set, the setting that replaced it stops working."],
+    ["same", "The same", "Nothing to decide."]
+  ];
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (key) {
+      if (key === "text") node.textContent = attrs[key];
+      else if (key === "class") node.className = attrs[key];
+      else node.setAttribute(key, attrs[key]);
+    });
+    (children || []).forEach(function (child) { if (child) node.appendChild(child); });
+    return node;
+  }
+
+  function valueOf(row, side) {
+    var s = row[side];
+    if (!s) return el("span", { class: "soft", text: "not set" });
+    if (row.secret) return el("span", { class: "soft", text: s.value === "" && !s.fromSecret ? "set, empty" : "set" });
+    if (s.fromSecret) return el("span", { class: "soft", text: "set, from a Secret" });
+    return el("div", { class: "value", text: s.value === "" ? '""' : s.value });
+  }
+
+  function chooser(row, options) {
+    var box = el("div", {});
+    options.forEach(function (option) {
+      var input = el("input", { type: "radio", name: "c-" + row.name, value: option[0] });
+      if (choices[row.name] === option[0]) input.checked = true;
+      input.addEventListener("change", function () { choices[row.name] = option[0]; update(); });
+      box.appendChild(el("label", {}, [input, document.createTextNode(" " + option[1] + "  ")]));
+    });
+    return box;
+  }
+
+  function whyBox(row, placeholder) {
+    var input = el("input", { class: "why", type: "text", placeholder: placeholder });
+    input.value = whys[row.name] || "";
+    input.addEventListener("input", function () { whys[row.name] = input.value; update(); });
+    return input;
+  }
+
+  function decision(row) {
+    if (row.group === "same") return el("span", { class: "soft", text: "kept" });
+    if (row.group === "different") return el("div", {}, [chooser(row, [["ours", "ours"], ["theirs", "yours"]]), whyBox(row, "Why keep yours?")]);
+    if (row.group === "ours") return el("div", {}, [chooser(row, [["ours", "add it"], ["skip", "leave it out"]]), whyBox(row, "Why leave it out?")]);
+    if (row.group === "theirs") {
+      if (row.secret) return el("span", { class: "soft", text: "kept where it is; not in the merged settings" });
+      return el("div", {}, [chooser(row, [["theirs", "keep it"], ["drop", "drop it"]]), whyBox(row, "Why keep it?")]);
+    }
+    return el("div", {}, [
+      chooser(row, [["drop", "drop it"], ["theirs", "keep it"]]),
+      el("div", { class: "warn", text: "Replaced by " + row.replacedBy + "." })
+    ]);
+  }
+
+  function render() {
+    var groups = $("groups");
+    groups.textContent = "";
+    GROUPS.forEach(function (g) {
+      var mine = rows.filter(function (row) { return row.group === g[0]; });
+      if (!mine.length) return;
+      groups.appendChild(el("h2", {}, [document.createTextNode(g[1] + " "), el("span", { class: "count", text: "(" + mine.length + ")" })]));
+      groups.appendChild(el("p", { class: "soft", text: g[2] }));
+      var table = el("table", {}, [el("tr", {}, [el("th", { text: "Setting" }), el("th", { text: "Ours" }), el("th", { text: "Yours" }), el("th", { text: "Decision" })])]);
+      mine.forEach(function (row) {
+        var oursCell = el("td", {}, [valueOf(row, "ours")]);
+        if (row.ours && row.ours.reason) oursCell.appendChild(el("div", { class: "reason", text: row.ours.reason }));
+        table.appendChild(el("tr", {}, [el("td", { class: "name", text: row.name }), oursCell, el("td", {}, [valueOf(row, "theirs")]), el("td", { class: "decide" }, [decision(row)])]));
+      });
+      groups.appendChild(table);
+    });
+  }
+
+  function update() {
+    var result = Merge.merged(rows, choices);
+    $("open").textContent = result.open.length ? "Not decided yet, so left out: " + result.open.join(", ") + ". Pick ours or yours for each, above." : "";
+    $("out-env").value = Merge.envFile(result, stamp);
+    $("out-k8s").value = Merge.k8sBlock(result, stamp);
+    $("note").value = Merge.note(rows, choices, whys, stamp, !$("no-values").checked);
+  }
+
+  function status(side, parsed) {
+    var box = $("status-" + side), n = parsed.order.length;
+    box.className = "status" + (n ? "" : " bad");
+    box.textContent = n ? n + " setting" + (n === 1 ? "" : "s") + " read" + (parsed.dupes.length ? "; set twice, the later used: " + parsed.dupes.join(", ") : "") : "No NLSQL_ settings found";
+  }
+
+  function refresh() {
+    var ours = Merge.parse(texts.ours), theirs = Merge.parse(texts.theirs);
+    if (texts.ours.trim()) status("ours", ours); else $("status-ours").textContent = "";
+    if (texts.theirs.trim()) status("theirs", theirs); else $("status-theirs").textContent = "";
+    var secretsInOurs = ours.order.filter(Merge.isSecret);
+    if (secretsInOurs.length) {
+      $("status-ours").className = "status bad";
+      $("status-ours").textContent = "This has keys in it (" + secretsInOurs.join(", ") + "): is it really recommended.env?";
+    }
+    if (!ours.order.length || !texts.theirs.trim()) { $("result").classList.add("hidden"); return; }
+    rows = Merge.compare(ours, theirs);
+    choices = Merge.defaults(rows);
+    whys = {};
+    stamp = "(not hashed)";
+    var digest = window.crypto && crypto.subtle && crypto.subtle.digest.bind(crypto.subtle);
+    var done = function () { render(); update(); $("result").classList.remove("hidden"); };
+    if (!digest) { done(); return; }
+    Merge.blobHash(texts.ours, digest).then(function (hash) { stamp = hash.slice(0, 7); done(); }, done);
+  }
+
+  ["ours", "theirs"].forEach(function (side) {
+    var area = $("text-" + side), drop = $("drop-" + side);
+    function take(text) { texts[side] = text; area.value = text; refresh(); }
+    function read(file) { var reader = new FileReader(); reader.onload = function () { take(String(reader.result)); }; reader.readAsText(file); }
+    area.addEventListener("input", function () { texts[side] = area.value; refresh(); });
+    $("file-" + side).addEventListener("change", function (e) { if (e.target.files[0]) read(e.target.files[0]); });
+    drop.addEventListener("dragover", function (e) { e.preventDefault(); drop.classList.add("over"); });
+    drop.addEventListener("dragleave", function () { drop.classList.remove("over"); });
+    drop.addEventListener("drop", function (e) {
+      e.preventDefault(); drop.classList.remove("over");
+      if (e.dataTransfer.files[0]) read(e.dataTransfer.files[0]);
+    });
+  });
+
+  $("no-values").addEventListener("change", update);
+  document.addEventListener("click", function (e) {
+    var copy = e.target.getAttribute("data-copy"), save = e.target.getAttribute("data-save");
+    if (copy) { $(copy).select(); navigator.clipboard ? navigator.clipboard.writeText($(copy).value) : document.execCommand("copy"); }
+    if (save) {
+      var link = el("a", { download: e.target.getAttribute("data-file") });
+      link.href = URL.createObjectURL(new Blob([$(save).value], { type: "text/plain" }));
+      link.click();
+      URL.revokeObjectURL(link.href);
+    }
+  });
+})();
+</script>
+</body>
+</html>
